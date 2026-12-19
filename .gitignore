@@ -1,0 +1,7 @@
+/target/
+/bin/
+/wallpapers/
+/.preview-cache/
+/assets/fonts/*.otf
+*.part
+.DS_Store
