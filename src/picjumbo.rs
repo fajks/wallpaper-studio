@@ -4,7 +4,9 @@
 //! ```html
 //! <a href="https://picjumbo.com/aerial-view-.../"><img srcset="//i0.wp.com/picjumbo.com/wp-content/uploads/aerial-view-....jpg?w=600&quality=80 600w"></a>
 //! ```
-//! - 缩略图走 `i0.wp.com` 的 WordPress 图片代理，`?w=600` 是压缩参数；
+//! - 缩略图走 `iN.wp.com`（WordPress Photon 图片 CDN）的代理，`?w=600` 是压缩参数；
+//!   **2026-12-19 实测：国内用户本机 `i0/i1/i2.wp.com` 被墙，`i3.wp.com` 可以直连**，
+//!   所以这里统一用 `i3.wp.com`；gui.rs 的 thumb_worker 里还会在 i3/i0/i1/i2 之间自动回退；
 //! - 去掉 `i0.wp.com/` 前缀和 `?w=` 参数就是原图，实测 `206 Partial Content`，可以直接下载。
 //!
 //! 分类：`https://picjumbo.com/free-photos/<分类>/`（实测 200）；翻页：`/free-photos/<分类>/page/N/`。
@@ -83,7 +85,7 @@ fn parse(html: &str) -> Vec<(String, String, Option<String>, Option<String>)> {
         if !seen.insert(original.clone()) {
             continue;
         }
-        let thumb = format!("https://i0.wp.com/picjumbo.com/wp-content/uploads/{file}?w=600&quality=80");
+        let thumb = format!("https://i3.wp.com/picjumbo.com/wp-content/uploads/{file}?w=600&quality=80");
         let title = slug
             .replace('-', " ")
             .replace(" free image", "")
@@ -188,6 +190,12 @@ mod tests {
         );
         assert_eq!(items[0].2.as_deref(), Some("https://picjumbo.com/aerial-view-of-ocean/"));
         assert_eq!(items[0].3.as_deref(), Some("aerial view of ocean"));
+        // 缩略图优先用国内可直连的 i3.wp.com（i0/i1/i2 在国内被墙）
+        assert!(
+            items[0].1.starts_with("https://i3.wp.com/picjumbo.com/wp-content/uploads/"),
+            "unexpected thumb: {}",
+            items[0].1
+        );
     }
 
     #[test]

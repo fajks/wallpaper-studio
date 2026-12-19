@@ -1,6 +1,6 @@
 [package]
 name = "wallpaper-dl"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 description = "壁纸工坊：15 个来源的原生桌面批量下载器（Rust + egui，含动态壁纸与代理支持），同时提供命令行"
 

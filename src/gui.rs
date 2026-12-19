@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::{dedupe_key, plan_filename, DownloadTask, MediaKind};
 use crate::downloader::{self, Engine};
+use crate::free_proxy;
 use crate::http;
 use crate::preview_cache;
 use crate::sources::{self, ApiKeys, SearchRequest};
@@ -620,6 +621,10 @@ pub struct WallpaperApp {
     auto_proxy: bool,
     proxy_state: ProxyState,
     proxy_rx: Option<Receiver<Result<String, String>>>,
+    /// 正在后台从公开列表筛选「内置免费代理」（设置页显示对应的进行中文案）
+    free_proxy_busy: bool,
+    /// 本次运行是否已经「自动」找过免费代理（搜失败自动触发只做一次，避免反复等待）
+    free_proxy_auto_tried: bool,
 
     // 侧栏按媒体类型分类：全部 / 图片 / 动态壁纸 / 素材
     cat_filter: Option<MediaKind>,
@@ -757,6 +762,8 @@ impl WallpaperApp {
             auto_proxy: saved.auto_proxy,
             proxy_state: ProxyState::Idle,
             proxy_rx: None,
+            free_proxy_busy: false,
+            free_proxy_auto_tried: false,
             cat_filter: None,
             pv_video: None,
             pv_cache: preview_cache::Stat::default(),
@@ -1433,7 +1440,7 @@ impl WallpaperApp {
         self.show_folder_modal = true;
     }
 
-    fn poll_channels(&mut self) {
+    fn poll_channels(&mut self, ctx: &egui::Context) {
         // 搜索结果（带代次，过期结果直接丢弃）
         if let Some(rx) = &self.search_rx {
             match rx.try_recv() {
@@ -1457,7 +1464,22 @@ impl WallpaperApp {
                                 self.toast("没有找到结果，试试换个关键词或站点", ToastKind::Warn);
                             }
                         }
-                        Err(msg) => self.search_error = Some(msg),
+                        Err(msg) => {
+                            self.search_error = Some(msg);
+                            // 懒人兜底：这个来源需要代理 + 当前没填代理 + 开了「直连失败自动改用代理」
+                            // → 自动去公开列表筛一个免费代理；筛到后 poll_proxy 会用新代理自动重搜。
+                            let needs_proxy = self.current_source().access == CnAccess::Proxy;
+                            if needs_proxy
+                                && self.auto_proxy
+                                && self.effective_proxy().is_none()
+                                && !self.free_proxy_auto_tried
+                                && self.proxy_rx.is_none()
+                            {
+                                self.free_proxy_auto_tried = true;
+                                self.toast("直连不通，正在自动寻找免费代理（约 10–25 秒）…", ToastKind::Warn);
+                                self.start_free_proxy(ctx);
+                            }
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => {}
@@ -1690,6 +1712,8 @@ fn thumb_worker(rx: Arc<Mutex<Receiver<ThumbJob>>>, tx: Sender<ThumbOut>, ctx: e
     // 客户端按代理设置缓存：代理没变就一直复用同一个连接池；用户在设置里改了代理立刻生效。
     // （旧版在这里固定用直连客户端，导致开了代理后搜索有结果、所有缩略图却是一片空白）
     let mut cached: Option<(Option<String>, Option<reqwest::blocking::Client>)> = None;
+    // 直连客户端：设置了代理但某个缩略图走代理失败时，回退直连再试一次（代理是公共节点时尤其有用）
+    let direct: Option<reqwest::blocking::Client> = http::build_client().ok();
     loop {
         let job = {
             let guard = match rx.lock() {
@@ -1713,19 +1737,33 @@ fn thumb_worker(rx: Arc<Mutex<Receiver<ThumbJob>>>, tx: Sender<ThumbOut>, ctx: e
             let bytes: Vec<u8> = if let Some(path) = job.local.as_ref() {
                 std::fs::read(path).map_err(|_| ())?
             } else {
-                let client = client_ref.ok_or(())?;
-                let mut req = client
-                    .get(&job.url)
-                    .header("User-Agent", http::DEFAULT_UA)
-                    .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
-                if let Some(r) = job.referer.as_deref() {
-                    req = req.header("Referer", r);
-                }
-                let resp = req.send().map_err(|_| ())?;
-                if !resp.status().is_success() {
-                    return Err(());
-                }
-                resp.bytes().map_err(|_| ())?.to_vec()
+                // 用某个客户端把这张缩略图拉下来：按回退链逐个试
+                // （例如 i3.wp.com → i0/i1/i2.wp.com：某个 CDN 分片被墙时自动换下一个）
+                let fetch_with = |client: &reqwest::blocking::Client| -> Option<Vec<u8>> {
+                    for url in http::thumb_fallback_urls(&job.url) {
+                        let mut req = client
+                            .get(&url)
+                            .header("User-Agent", http::DEFAULT_UA)
+                            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+                        if let Some(r) = job.referer.as_deref() {
+                            req = req.header("Referer", r);
+                        }
+                        let Ok(resp) = req.send() else { continue };
+                        if !resp.status().is_success() {
+                            continue;
+                        }
+                        match resp.bytes() {
+                            Ok(b) if !b.is_empty() => return Some(b.to_vec()),
+                            _ => continue,
+                        }
+                    }
+                    None
+                };
+                // 先用当前客户端（有代理就是走代理）；失败且配了代理时，再用直连兜底一次
+                let got = client_ref
+                    .and_then(fetch_with)
+                    .or_else(|| if client_ref.is_some() { direct.as_ref().and_then(fetch_with) } else { None });
+                got.ok_or(())?
             };
             let img = image::load_from_memory(&bytes).map_err(|_| ())?;
             // 卡片缩略图保留 720×480 上限，在高分屏上也保持清晰
@@ -1750,6 +1788,8 @@ fn preview_worker(
 ) {
     // 同 thumb_worker：客户端跟着任务的代理走，否则开了代理也拉不到原图高清预览
     let mut cached: Option<(Option<String>, Option<reqwest::blocking::Client>)> = None;
+    // 大图预览同理：走代理失败时回退直连再试一次
+    let direct: Option<reqwest::blocking::Client> = http::build_client().ok();
     loop {
         let job = {
             let guard = match rx.lock() {
@@ -1768,19 +1808,25 @@ fn preview_worker(
         }
         let client_ref = cached.as_ref().and_then(|(_, c)| c.as_ref());
         let result = (|| -> Result<egui::ColorImage, ()> {
-            let client = client_ref.ok_or(())?;
-            let mut req = client
-                .get(&job.url)
-                .header("User-Agent", http::DEFAULT_UA)
-                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
-            if let Some(r) = job.referer.as_deref() {
-                req = req.header("Referer", r);
-            }
-            let resp = req.send().map_err(|_| ())?;
-            if !resp.status().is_success() {
-                return Err(());
-            }
-            let bytes = resp.bytes().map_err(|_| ())?;
+            let fetch_with = |client: &reqwest::blocking::Client| -> Option<Vec<u8>> {
+                let mut req = client
+                    .get(&job.url)
+                    .header("User-Agent", http::DEFAULT_UA)
+                    .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+                if let Some(r) = job.referer.as_deref() {
+                    req = req.header("Referer", r);
+                }
+                let resp = req.send().ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let b = resp.bytes().ok()?;
+                if b.is_empty() { None } else { Some(b.to_vec()) }
+            };
+            let bytes = client_ref
+                .and_then(fetch_with)
+                .or_else(|| if client_ref.is_some() { direct.as_ref().and_then(fetch_with) } else { None })
+                .ok_or(())?;
             let img = image::load_from_memory(&bytes).map_err(|_| ())?;
             let big = img.thumbnail(1600, 1000);
             let rgba = big.to_rgba8();
@@ -2612,10 +2658,19 @@ impl WallpaperApp {
         if let Some(rx) = self.proxy_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(p)) => {
+                    let from_free = self.free_proxy_busy;
+                    self.free_proxy_busy = false;
                     self.proxy = p.clone();
-                    self.proxy_state = ProxyState::Ok(p);
+                    self.proxy_state = ProxyState::Ok(p.clone());
                     self.persist();
-                    self.toast("代理可用，已保存", ToastKind::Ok);
+                    if from_free {
+                        self.toast(
+                            format!("已启用内置免费代理 {p}（公共节点，失效就再点一次「免费代理」）"),
+                            ToastKind::Ok,
+                        );
+                    } else {
+                        self.toast("代理可用，已保存", ToastKind::Ok);
+                    }
                     // 自动检测成功后，如果现在页面是空的或刚才报错，立刻用新代理重新加载
                     // —— 别让用户「检测成功」之后还要自己再点一次搜索/来源
                     if self.has_searched && !self.searching && (self.tasks.is_empty() || self.search_error.is_some()) {
@@ -2623,11 +2678,13 @@ impl WallpaperApp {
                     }
                 }
                 Ok(Err(msg)) => {
+                    self.free_proxy_busy = false;
                     self.proxy_state = ProxyState::Bad(msg.clone());
                     self.toast(msg, ToastKind::Warn);
                 }
                 Err(TryRecvError::Empty) => self.proxy_rx = Some(rx),
                 Err(TryRecvError::Disconnected) => {
+                    self.free_proxy_busy = false;
                     self.proxy_state = ProxyState::Bad("检测线程意外退出".to_string());
                 }
             }
@@ -2751,7 +2808,7 @@ impl WallpaperApp {
             self.net_rx = None;
             self.net_probing = false;
         }
-        self.poll_channels();
+        self.poll_channels(ctx);
     }
 
 // ------------------------------ 左侧导航栏 ------------------------------
@@ -6818,6 +6875,9 @@ impl WallpaperApp {
                             if ui.add(mk("测试")).clicked() {
                                 self.test_proxy(ctx);
                             }
+                            if ui.add(mk("免费代理")).clicked() {
+                                self.start_free_proxy(ctx);
+                            }
                         });
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
@@ -6840,7 +6900,13 @@ impl WallpaperApp {
                                     RichText::new("未检测").font(font(10.5)).color(FAINT),
                                 ),
                                 ProxyState::Checking => ui.label(
-                                    RichText::new("检测中…").font(font(10.5)).color(WARN),
+                                    RichText::new(if self.free_proxy_busy {
+                                        "正在从公开列表筛选免费代理（约 10–25 秒）…"
+                                    } else {
+                                        "检测中…"
+                                    })
+                                    .font(font(10.5))
+                                    .color(WARN),
                                 ),
                                 ProxyState::Ok(p) => ui.label(
                                     RichText::new(format!("可用：{p}")).font(font(10.5)).color(OK),
@@ -6853,6 +6919,12 @@ impl WallpaperApp {
                         ui.add_space(3.0);
                         ui.label(
                             RichText::new("Clash 常见 7890 · v2rayN 10809 · SS 1080；留空 = 直连；不写协议默认 http://，也支持 socks5://")
+                                .font(font(10.5))
+                                .color(FAINT),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("「免费代理」：从公开列表自动测速挑公共节点（实验性，约 15–40 秒）。免费公共代理成功率低、容易失效、速度一般，只适合临时抓公开图片，别用来登录账号或付款；长期用建议自备 Clash / v2rayN 后点「自动检测」。")
                                 .font(font(10.5))
                                 .color(FAINT),
                         );
@@ -7096,6 +7168,7 @@ impl WallpaperApp {
             return;
         }
         self.proxy_state = ProxyState::Checking;
+        self.free_proxy_busy = false;
         let (tx, rx) = mpsc::channel();
         self.proxy_rx = Some(rx);
         let repaint = ctx.clone();
@@ -7128,6 +7201,37 @@ impl WallpaperApp {
         ctx.request_repaint();
     }
 
+    /// 内置免费代理（实验性）：从公开列表拉候选 → 并发测速 → 再用真实目标站点复核 → 填进代理框。
+    /// 全程后台线程，结果走和「自动检测 / 测试」同一条 proxy_rx 通道（poll_proxy 统一处理）。
+    fn start_free_proxy(&mut self, ctx: &egui::Context) {
+        if self.proxy_rx.is_some() {
+            self.toast("正在检测/筛选，稍等…", ToastKind::Warn);
+            return;
+        }
+        self.proxy_state = ProxyState::Checking;
+        self.free_proxy_busy = true;
+        let (tx, rx) = mpsc::channel();
+        self.proxy_rx = Some(rx);
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<String, String> {
+                let hits = free_proxy::find_fastest()?;
+                for h in &hits {
+                    if free_proxy::verify(&h.proxy) {
+                        return Ok(h.proxy.clone());
+                    }
+                }
+                Err(format!(
+                    "这次筛到 {} 个能连外网的公共节点，但访问 Wallhaven 复核都没通过。公共免费代理成功率本来就很低（不是程序坏了），可以再点几次「免费代理」，或用自己的 Clash / v2rayN 点「自动检测」",
+                    hits.len()
+                ))
+            })();
+            let _ = tx.send(res);
+            repaint.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+
     /// 手动测试当前填的代理地址
     fn test_proxy(&mut self, ctx: &egui::Context) {
         if self.proxy_rx.is_some() {
@@ -7139,6 +7243,7 @@ impl WallpaperApp {
             return;
         };
         self.proxy_state = ProxyState::Checking;
+        self.free_proxy_busy = false;
         let (tx, rx) = mpsc::channel();
         self.proxy_rx = Some(rx);
         let repaint = ctx.clone();

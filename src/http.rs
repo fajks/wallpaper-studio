@@ -47,6 +47,35 @@ pub fn normalize_proxy(proxy: &str) -> String {
     }
 }
 
+/// 缩略图地址的回退链（按顺序尝试，第一个成功就返回）。
+///
+/// 目前只有 Picjumbo 的缩略图放在 WordPress Photon CDN（`i0~i3.wp.com` 四个分片，同一张图）。
+/// 2026-12-19 在国内用户本机实测：`i0/i1/i2.wp.com` 被墙（连接超时），`i3.wp.com` 可以直连。
+/// 所以遇到 `iN.wp.com` 的地址时，统一把 `i3.wp.com` 放第一位，再依次回退 i0/i1/i2 ——
+/// 海外网络四个分片都通，第一个就会成功；国内用户不用开代理也能看到缩略图。
+/// 其它域名的地址原样返回（只试一次）。
+pub fn thumb_fallback_urls(url: &str) -> Vec<String> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return vec![url.to_string()];
+    };
+    let Some((host, path)) = rest.split_once('/') else {
+        return vec![url.to_string()];
+    };
+    let b = host.as_bytes();
+    let is_photon = b.len() == 9 && b[0] == b'i' && b[1].is_ascii_digit() && &host[2..] == ".wp.com";
+    if !is_photon {
+        return vec![url.to_string()];
+    }
+    let mut out: Vec<String> = Vec::with_capacity(4);
+    for h in ["i3.wp.com", "i0.wp.com", "i1.wp.com", "i2.wp.com"] {
+        let cand = format!("{scheme}://{h}/{path}");
+        if !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
 /// 可自定义超时的客户端（同一个入口，代理规则一致）。
 /// 搜索时直连尝试用短超时快失败，走代理给宽一点；连通性检测用几秒超时。
 pub fn build_client_ex(proxy: Option<&str>, connect: Duration, total: Duration) -> Result<Client> {
@@ -381,5 +410,24 @@ mod tests {
         assert!(!idx.contains("alphacoders", "605592"), ".part 不应算已下载");
         assert!(!idx.contains("backiee", "1"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn photon_urls_prefer_i3() {
+        let v = thumb_fallback_urls("https://i0.wp.com/picjumbo.com/wp-content/uploads/a.jpg?w=600&quality=80");
+        assert_eq!(v.len(), 4);
+        assert!(v[0].starts_with("https://i3.wp.com/picjumbo.com/wp-content/uploads/a.jpg?w=600"));
+        assert!(v.iter().any(|u| u.starts_with("https://i0.wp.com/")));
+        let v3 = thumb_fallback_urls("https://i3.wp.com/picjumbo.com/x.jpg?w=600");
+        assert_eq!(v3[0], "https://i3.wp.com/picjumbo.com/x.jpg?w=600");
+        assert_eq!(v3.iter().filter(|u| u.starts_with("https://i3.wp.com/")).count(), 1);
+    }
+
+    #[test]
+    fn other_hosts_unchanged() {
+        let u = "https://images.unsplash.com/photo-1?w=600";
+        assert_eq!(thumb_fallback_urls(u), vec![u.to_string()]);
+        let u2 = "https://i3.example.com/a.jpg";
+        assert_eq!(thumb_fallback_urls(u2), vec![u2.to_string()]);
     }
 }
