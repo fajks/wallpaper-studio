@@ -1,0 +1,18 @@
+# 壁纸工坊 Wallpaper Studio v0.6.2 · SHA-256 校验值
+#
+# 校验方法（Windows PowerShell）：
+#   Get-FileHash .\wallpaper-studio-v0.6.2-windows-x64.zip -Algorithm SHA256
+#   Get-FileHash .\wallpaper-dl-windows-x64.exe -Algorithm SHA256
+# 校验方法（Linux）：
+#   sha256sum -c SHA256SUMS.txt
+#
+# 说明：
+# - wallpaper-studio-v0.6.2-windows-x64.zip 是发给用户的 Windows 压缩包（20833472 字节），
+#   解压后里面就是 wallpaper-dl-windows-x64.exe（30608384 字节）。两个值都可核对。
+# - 这些是 v0.6.2 构建产物的校验值，由项目作者（GitHub: fajks）在本机构建后生成。
+# - 本文件本身随源码一起提交在仓库根目录，用于确认下载到的文件与作者发布的一致。
+
+f878d680ba383adaff08894b64c6e576c54c587313674ff7099db60b84f255a6  wallpaper-studio-v0.6.2-windows-x64.zip
+d7c2914a2ea46b37aee6823da2f0f67cb55b64de7d22eb41b937cb39e1faddcc  wallpaper-dl-windows-x64.exe
+c82f34bbc6020a59234a0cc48064a9b8195ba00461c1b3c8fa45ba039e1dcd5b  wallpaper-dl-linux-x64
+67fcdf14527b95e5ffbdaafbb7f6970c161f22be51c538f0f2146774edb93021  wallpaper-studio-v0.6.2-src.zip
